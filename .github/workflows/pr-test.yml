@@ -1,0 +1,159 @@
+name: HCU CI
+
+on:
+  pull_request_target:
+    branches:
+      - 26.2.0-dev
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Runs caused by unrelated labels use their own group so they cannot cancel
+  # an approved HCU run for the same pull request.
+  group: hcu-probe-ci-${{ (github.event.action == 'labeled' && github.event.label.name != 'ready-hcu') && github.run_id || github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 构建 Wheel（${{ matrix.image_tag }}）
+    # PR code can reach ARC runners only when a maintainer applies this label.
+    # A later push needs the label to be removed and applied again.
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'ready-hcu')
+    runs-on: hygon-build
+    timeout-minutes: 30
+    container:
+      image: ${{ format('{0}/hcu/base/dtk:{1}', vars.HARBOR_SITE, matrix.image_tag) }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - image_tag: 26.04-rockylinux8.6-py3.10
+            torch_version: 2.11.0
+          - image_tag: 26.10-rockylinux8.6-py3.12
+            torch_version: 2.13.0
+          - image_tag: 27.04-rockylinux8.6-py3.12
+            torch_version: 2.13.0
+    env:
+      BUILD_RUN_ROOT: /ci_public/hcu_probe-das/runs/${{ github.run_id }}/${{ github.run_attempt }}/build/${{ matrix.image_tag }}
+      CI_IMAGE_TAG: ${{ matrix.image_tag }}
+      CI_TORCH_VERSION: ${{ matrix.torch_version }}
+      PYPI_URL: ${{ vars.PYPI_URL }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+
+      - name: 构建并修复 manylinux Wheel
+        shell: bash
+        run: bash scripts/ci/build.sh
+
+  test:
+    name: HCU 单元测试（${{ matrix.image_tag }}）
+    needs: build
+    runs-on: hygon-bw1100-1card
+    timeout-minutes: 90
+    container:
+      image: ${{ format('{0}/hcu/base/dtk:{1}', vars.HARBOR_SITE, matrix.image_tag) }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - image_tag: 26.04-rockylinux8.6-py3.10
+            torch_version: 2.11.0
+          - image_tag: 26.10-rockylinux8.6-py3.12
+            torch_version: 2.13.0
+          - image_tag: 27.04-rockylinux8.6-py3.12
+            torch_version: 2.13.0
+    env:
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      PYTORCH_DAS_SPEC: torch==${{ matrix.torch_version }}
+      CI_IMAGE_TAG: ${{ matrix.image_tag }}
+      BUILD_RUN_ROOT: /ci_public/hcu_probe-das/runs/${{ github.run_id }}/${{ github.run_attempt }}/build/${{ matrix.image_tag }}
+      LOCAL_RUN_ROOT: /ci_public/hcu_probe-das/runs/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.image_tag }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+
+      - name: 运行单元测试
+        shell: bash
+        run: bash scripts/ci/test.sh
+
+      - name: 保存报告到共享存储
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${LOCAL_RUN_ROOT}"
+          if [[ -d "${GITHUB_WORKSPACE}/test/hcuprobe_test/report" ]]; then
+            rm -rf -- "${LOCAL_RUN_ROOT}/report"
+            cp -a --no-preserve=ownership \
+              "${GITHUB_WORKSPACE}/test/hcuprobe_test/report" "${LOCAL_RUN_ROOT}/"
+            echo "报告已保存到 ${LOCAL_RUN_ROOT}"
+          else
+            echo "未生成测试报告。"
+          fi
+
+      - name: 上传测试报告
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcu-probe-ci-${{ matrix.image_tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test/hcuprobe_test/report/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: 上传 JUnit 测试结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcu-probe-junit-${{ matrix.image_tag }}
+          path: test/hcuprobe_test/report/*_junit.xml
+          if-no-files-found: error
+          retention-days: 14
+
+  report:
+    name: HCU 测试结果
+    needs: [build, test]
+    if: >-
+      always() &&
+      github.event_name == 'pull_request_target' &&
+      (needs.test.result == 'success' || needs.test.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载 JUnit 测试结果
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hcu-probe-junit-*
+          path: reports
+
+      - name: 发布 HCU 测试结果
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/**/*_junit.xml
+          commit: ${{ github.event.pull_request.head.sha }}
+          check_name: HCU 测试结果
+          comment_title: HCU 测试结果
+          check_run_annotations_branch: '*'
